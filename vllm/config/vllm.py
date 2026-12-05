@@ -108,6 +108,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "DeepseekV41ForCausalLM",
         "Dots3NoteForCausalLM",
         "Dots3NoteMTPModel",
+        "ErgoForCausalLM",
         "Glm5NextForCausalLM",
         "Glm5NextForConditionalGeneration",
         "Glm5NextMTPModel",
@@ -133,6 +134,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MuseSparkForConditionalGeneration",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
         "Qwen4ExpMTP",
         "Step5ForCausalLM",
         "Step5ForConditionalGeneration",
@@ -1365,12 +1367,42 @@ class VllmConfig:
             )
 
     def _verify_kv_transfer_compat(self) -> None:
-        """Reject configurations that silently corrupt KV transfers."""
+        """Reject unsupported KV transfer combinations."""
         if (
             self.kv_transfer_config is None
             or self.kv_transfer_config.kv_connector is None
         ):
             return
+
+        if (
+            self.speculative_config is not None
+            and self.speculative_config.use_remote_draft()
+        ):
+            pending = [self.kv_transfer_config]
+            while pending:
+                connector = pending.pop()
+                if connector.kv_connector == "MultiConnector":
+                    # Child connectors use their own roles, independently of
+                    # the wrapper's role.
+                    pending.extend(
+                        KVTransferConfig(**child)
+                        for child in connector.kv_connector_extra_config.get(
+                            "connectors", []
+                        )
+                    )
+                elif connector.is_kv_consumer or (
+                    connector.kv_connector in ("NixlConnector", "NixlPullConnector")
+                    and connector.kv_connector_extra_config.get(
+                        "bidirectional_kv_xfer", False
+                    )
+                ):
+                    raise ValueError(
+                        "remote drafting does not support KV consumers "
+                        f"({connector.kv_connector}): external KV hits skip "
+                        "the full target prefill required by the remote drafter, "
+                        "even with prefix caching disabled. Disable KV "
+                        "consumption/offloading or use local drafting."
+                    )
 
         if self.model_config is not None and self.model_config.enable_sleep_mode:
             # Lazy import to avoid circular dependencies
@@ -1455,6 +1487,32 @@ class VllmConfig:
         model_config = self.model_config
         if model_config is None or not model_config.enable_trace_replay:
             return
+
+    def _verify_prefill_hold(self) -> None:
+        # Only the DP engine core feeds the hold; anywhere else it never holds.
+        if not self.scheduler_config.enable_prefill_hold:
+            return
+        if self.parallel_config.data_parallel_size == 1 or (
+            self.model_config is not None and not self.model_config.is_moe
+        ):
+            raise ValueError(
+                "enable_prefill_hold requires data parallelism "
+                "(data_parallel_size > 1) on a MoE model."
+            )
+        if self.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError(
+                "enable_prefill_hold cannot be combined with "
+                "pipeline_parallel_size > 1."
+            )
+        kv_transfer_config = self.kv_transfer_config
+        if kv_transfer_config is not None and (
+            kv_transfer_config.is_kv_producer != kv_transfer_config.is_kv_consumer
+        ):
+            logger.warning(
+                "enable_prefill_hold has no effect on a prefill-only or "
+                "decode-only instance: it holds prefills only while they would "
+                "stall running decodes."
+            )
 
     def _check_supports_watermarking(
         self,
@@ -1602,6 +1660,7 @@ class VllmConfig:
             in (
                 "Qwen4ExpForCausalLM",
                 "Qwen4ExpForConditionalGeneration",
+                "Qwen4MoeForConditionalGeneration",
             )
         ):
             if self.parallel_config.use_ubatching:
@@ -1719,6 +1778,7 @@ class VllmConfig:
 
         self._verify_sampling_replay_config()
         self._verify_trace_replay_config()
+        self._verify_prefill_hold()
 
         # A NIXL side is either fully replicated or fully DCP-sharded; MLA only.
         if (
@@ -2369,6 +2429,7 @@ class VllmConfig:
         # Resolve kv_offloading-derived connector name into kv_transfer_config
         # before the HMA check below, which inspects the connector class.
         self._post_init_kv_transfer_config()
+        self._verify_kv_transfer_compat()
         if (
             self.attention_config.hisparse_config is not None
             and hisparse_host_pool_gib(self.kv_transfer_config) is None
@@ -2477,7 +2538,6 @@ class VllmConfig:
                 )
             self.compilation_config.debug_dump_path = env_path
 
-        self._verify_kv_transfer_compat()
         if self.use_cumem_cudagraph_pool:
             # NCCL graph registration pins the offloaded pool; workers inherit this.
             value = os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")

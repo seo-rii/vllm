@@ -54,6 +54,9 @@ from vllm.distributed.parallel_state import (
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.model_executor.layers.mamba.checkpoint import (
+    align_mamba_prefill_checkpoints,
+)
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     initialize_mamba_ssu_backend,
 )
@@ -63,7 +66,10 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.utils import log_layer_backends
-from vllm.model_executor.models.interfaces import requires_raw_input_tokens
+from vllm.model_executor.models.interfaces import (
+    pp_tensors_are_sequence_sharded,
+    requires_raw_input_tokens,
+)
 from vllm.model_executor.offloader import (
     create_offloader,
     get_offloader,
@@ -327,8 +333,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculative_config.uses_aux_hidden_states
             )
 
-        # Draft tokens propagation - for spec-dec + struct outputs.
-        self.draft_tokens_handler = DraftTokensHandler(self.device)
+        # Remote fallback must propagate zero-length drafts to the scheduler.
+        self.draft_tokens_handler = DraftTokensHandler(
+            self.device,
+            variable_length=(
+                self.speculative_config is not None
+                and self.speculative_config.use_remote_draft()
+            ),
+        )
 
         # Built before memory profiling; block tables are attached at KV init.
         self.pcp_manager = pcp.maybe_build_pcp_manager(
@@ -470,6 +482,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.pp_handler is not None:
             self.pp_handler.relay_positions = (
                 self.model_state.positions_depend_on_encoder
+            )
+            self.pp_handler.sequence_sharded = pp_tensors_are_sequence_sharded(
+                self.model
             )
 
         self.decode_query_len = (
@@ -1290,6 +1305,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         preempted_req_ids = scheduler_output.preempted_req_ids
         if preempted_req_ids:
             finished_req_ids = finished_req_ids.union(preempted_req_ids)
+        if self.speculator is not None:
+            self.speculator.close_requests(finished_req_ids)
         # Sorted so every TP rank frees request slots in the same order.
         # Features like batch-sharded sampling derive rank request ownership
         # from the slot index.
@@ -1312,6 +1329,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
+
+            if (
+                self.speculative_config is not None
+                and self.speculative_config.use_remote_draft()
+                and (
+                    req_id in self.req_states.req_id_to_index
+                    or new_req_data.num_computed_tokens != 0
+                )
+            ):
+                raise ValueError(
+                    "remote drafter requires new requests to prefill from zero; "
+                    "streaming input updates and cached prefixes are unsupported"
+                )
 
             # Streaming input update: request already exists from a prior
             # chunk. Remove old state so it can be cleanly re-added below
@@ -1689,6 +1719,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 int(num_scheduled_tokens_upper_bound.max())
                 if adaptive_verification is not None
                 else None
+            ),
+            mamba_prefill_checkpoints=align_mamba_prefill_checkpoints(
+                scheduler_output.mamba_prefill_checkpoints, req_ids
             ),
         )
         if self.pcp_manager is not None:
@@ -2154,10 +2187,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_tokens = input_batch.num_tokens
                 received = intermediate_tensors.tensors
                 for k, v in self.intermediate_tensors.tensors.items():
+                    t = received[k][:num_tokens]
                     # Some PP transports receive into the persistent tensors.
-                    if received[k].data_ptr() != v.data_ptr():
-                        v[:num_tokens].copy_(received[k][:num_tokens])
+                    if t.data_ptr() != v.data_ptr():
+                        # A sequence-sharded tensor has fewer rows than tokens.
+                        v[: t.shape[0]].copy_(t)
                 assert self.pp_handler is not None
+                self.pp_handler.check_sequence_shard(
+                    intermediate_tensors,
+                    num_tokens,
+                    input_batch.num_tokens_after_padding,
+                )
                 self.pp_handler.receive_positions(
                     intermediate_tensors, model_inputs["positions"], num_tokens
                 )

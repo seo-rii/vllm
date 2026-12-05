@@ -65,6 +65,15 @@ class LLMEngine:
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
         multiprocess_mode: bool = False,
     ) -> None:
+        if (
+            not multiprocess_mode
+            and vllm_config.model_config.checkpoint_prepare_on_startup
+        ):
+            # Only an engine core in its own process prepares at startup.
+            raise ValueError(
+                "checkpoint_prepare_on_startup requires "
+                "VLLM_ENABLE_V1_MULTIPROCESSING=1"
+            )
         configure_logging_if_needed(vllm_config.logging_config)
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -250,6 +259,7 @@ class LLMEngine:
 
         # Process raw inputs into the request.
         if isinstance(prompt, EngineCoreRequest):
+            self.input_processor.validate_resumable(prompt.resumable)
             logger.warning_once(
                 "Passing EngineCoreRequest to LLMEngine.generate() and .add_requests() "
                 "is deprecated and will be removed in the future. You should "
@@ -360,6 +370,7 @@ class LLMEngine:
                 engine_core_timestamp=outputs.timestamp,
                 iteration_stats=iteration_stats,
                 weight_version=outputs.weight_version,
+                packed_logprobs=outputs.packed_logprobs,
             )
 
             mm_processor_cache = self.renderer.mm_processor_cache
